@@ -108,6 +108,34 @@ pub struct Graph {
     imp: GraphImp,
 }
 
+#[cfg(feature = "vulkan")]
+pub struct AsyncCopy(vulkan::AsyncCopy);
+
+#[cfg(feature = "vulkan")]
+impl AsyncCopy {
+    pub fn is_done(&self) -> bool {
+        self.0.is_done()
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        self.0.wait()
+    }
+}
+
+#[cfg(not(feature = "vulkan"))]
+pub struct AsyncCopy;
+
+#[cfg(not(feature = "vulkan"))]
+impl AsyncCopy {
+    pub fn is_done(&self) -> bool {
+        true
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// A GPU for the decode engine.
 pub struct Gpu {
     pub api: Api,
@@ -357,6 +385,26 @@ impl Gpu {
         on!(self, d => {
             let w: Vec<_> = writes.iter().map(|&(b, o, x)| (d.pick(b), o, x)).collect();
             d.write_many(&w)
+        })
+    }
+
+    pub fn copy_many_async(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)]) -> Result<Option<AsyncCopy>> {
+        match &self.imp {
+            #[cfg(feature = "vulkan")]
+            Imp::Vk(d) => {
+                let cs: Vec<_> = copies.iter().map(|&(s, so, dst, doff, n)| (d.pick(s), so, d.pick(dst), doff, n)).collect();
+                Ok(d.copy_many_async(&cs)?.map(AsyncCopy))
+            }
+            #[allow(unreachable_patterns)]
+            _ => Ok(None),
+        }
+    }
+
+    pub fn copy_and_write(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)], writes: &[(&Buffer, usize, &[u8])]) -> Result<()> {
+        on!(self, d => {
+            let cs: Vec<_> = copies.iter().map(|&(s, so, dst, doff, n)| (d.pick(s), so, d.pick(dst), doff, n)).collect();
+            let ws: Vec<_> = writes.iter().map(|&(b, o, x)| (d.pick(b), o, x)).collect();
+            d.copy_and_write(&cs, &ws)
         })
     }
 

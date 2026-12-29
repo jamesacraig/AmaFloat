@@ -355,8 +355,11 @@ fn stats(r: &Runner) -> Result<()> {
 }
 
 #[cfg(not(feature = "cuda"))]
-fn profile(_r: &mut Runner, _next: u32) -> Result<()> {
-    anyhow::bail!("--profile needs the CUDA fast engine")
+fn profile(r: &mut Runner, _next: u32) -> Result<()> {
+    if let Runner::VkQ4(m) = r {
+        return m.profile_tokens(20);
+    }
+    anyhow::bail!("--profile needs the CUDA fast engine or Vulkan Qwen4")
 }
 
 #[cfg(feature = "cuda")]

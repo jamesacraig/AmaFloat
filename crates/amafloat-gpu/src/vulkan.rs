@@ -182,6 +182,8 @@ pub struct Vulkan {
     pdev: vk::PhysicalDevice,
     queue: vk::Queue,
     pool: vk::CommandPool,
+    side_queue: Option<vk::Queue>,
+    side_pool: Option<vk::CommandPool>,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     /// Device name.
     pub name: String,
@@ -357,8 +359,13 @@ impl Vulkan {
             .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && q.timestamp_valid_bits > 0)
             .with_context(|| format!("{name}: no compute queue with timestamps"))? as u32;
 
+        let side_fi = qf.iter().enumerate().find(|(i, q)| *i != qfi as usize && q.queue_flags.contains(vk::QueueFlags::COMPUTE)).map(|(i, _)| i as u32);
         let prio = [1.0f32];
-        let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
+        let prio_side = [1.0f32];
+        let mut qci = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
+        if let Some(sf) = side_fi {
+            qci.push(vk::DeviceQueueCreateInfo::default().queue_family_index(sf).queue_priorities(&prio_side));
+        }
         let mut ext_names: Vec<*const c_char> = Vec::new();
         // AMAF_VK_STATS=1: print the driver's pipeline statistics (registers, ...).
         let stats = std::env::var_os("AMAF_VK_STATS").is_some() && has_ext(&exts, ash::khr::pipeline_executable_properties::NAME);
@@ -401,6 +408,18 @@ impl Vulkan {
                 &vk::CommandPoolCreateInfo::default().queue_family_index(qfi).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?
+        };
+        let (side_queue, side_pool) = match side_fi {
+            Some(sf) => unsafe {
+                (
+                    Some(device.get_device_queue(sf, 0)),
+                    Some(device.create_command_pool(
+                        &vk::CommandPoolCreateInfo::default().queue_family_index(sf).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                        None,
+                    )?),
+                )
+            },
+            None => (None, None),
         };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
         let inner = Arc::new(Inner { _entry: entry, instance, device });
@@ -460,6 +479,8 @@ impl Vulkan {
             inner,
             pdev,
             queue,
+            side_queue,
+            side_pool,
             pool,
             mem_props,
             name,
@@ -537,6 +558,7 @@ impl Vulkan {
     /// Zeroed storage buffer in host-visible, coherent memory, mapped. `device_local`:
     /// prefer a type that is also device local (unified memory, resizable BAR).
     pub fn alloc_host(&self, bytes: usize, device_local: bool) -> Result<Buffer> {
+        // Prefer HOST_CACHED for system-RAM mappings so CPU writes are cached and GPU L2 can cache PCIe reads.
         let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let mut b = self.buffer_typed(
             bytes as u64,
@@ -549,7 +571,7 @@ impl Vulkan {
                     })
                 };
                 let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-                let t = if device_local { pick(hv | dl, vk::MemoryPropertyFlags::empty()).or_else(|| pick(hv, dl)) } else { pick(hv, dl) };
+                let t = if device_local { pick(hv | dl, vk::MemoryPropertyFlags::empty()).or_else(|| pick(hv, dl)) } else { pick(hv | vk::MemoryPropertyFlags::HOST_CACHED, dl).or_else(|| pick(hv, dl)) };
                 t.or_else(|| pick(hv, vk::MemoryPropertyFlags::empty())).context("no host-visible memory type")
             },
         )?;
@@ -635,13 +657,29 @@ impl Vulkan {
         Ok(out)
     }
 
+    fn wait_fence(&self, fence: vk::Fence) -> std::result::Result<(), vk::Result> {
+        let d = &self.inner.device;
+        if std::env::var("AMAF_VK_SPIN").map_or(true, |v| v != "0") {
+            unsafe {
+                loop {
+                    match d.get_fence_status(fence) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => std::hint::spin_loop(),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+        unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }
+    }
+
     fn submit_wait(&self, cb: vk::CommandBuffer) -> Result<()> {
         let d = &self.inner.device;
         unsafe {
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let cbs = [cb];
             let r =
-                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
+                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| self.wait_fence(fence));
             d.destroy_fence(fence, None);
             r?;
         }
@@ -1015,6 +1053,34 @@ pub struct Graph {
     pub len: usize,
 }
 
+pub struct AsyncCopy {
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+    pool: vk::CommandPool,
+    inner: Arc<Inner>,
+}
+
+impl AsyncCopy {
+    pub fn is_done(&self) -> bool {
+        unsafe { self.inner.device.get_fence_status(self.fence).unwrap_or(false) }
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        unsafe { self.inner.device.wait_for_fences(&[self.fence], true, u64::MAX)? };
+        Ok(())
+    }
+}
+
+impl Drop for AsyncCopy {
+    fn drop(&mut self) {
+        let _ = self.wait();
+        unsafe {
+            self.inner.device.free_command_buffers(self.pool, &[self.cb]);
+            self.inner.device.destroy_fence(self.fence, None);
+        }
+    }
+}
+
 impl Drop for Graph {
     fn drop(&mut self) {
         unsafe {
@@ -1052,6 +1118,9 @@ impl Vulkan {
             let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
             d.cmd_pipeline_barrier(cb, stages | vk::PipelineStageFlags::HOST, stages, vk::DependencyFlags::empty(), &mb0, &[], &[]);
             let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(all)];
+            let comp_bar = std::env::var("AMAF_VK_COMP_BAR").map_or(false, |v| v == "1");
+            let stages_c = vk::PipelineStageFlags::COMPUTE_SHADER;
+            let mb_c = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
             for st in steps {
                 match st {
                     Step::Op { kernel, spec, idx, groups } => {
@@ -1103,7 +1172,11 @@ impl Vulkan {
                         d.cmd_copy_buffer(cb, src.buf, dst.buf, &region);
                     }
                 }
-                d.cmd_pipeline_barrier(cb, stages, stages, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                if comp_bar && matches!(st, Step::Op { .. } | Step::OpGrid { .. }) {
+                    d.cmd_pipeline_barrier(cb, stages_c, stages_c, vk::DependencyFlags::empty(), &mb_c, &[], &[]);
+                } else {
+                    d.cmd_pipeline_barrier(cb, stages, stages, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                }
             }
             // -> host reads of mapped buffers.
             let mh = [vk::MemoryBarrier::default()
@@ -1125,7 +1198,7 @@ impl Vulkan {
         unsafe {
             let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let r =
-                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| d.wait_for_fences(&[fence], true, u64::MAX));
+                d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).and_then(|_| self.wait_fence(fence));
             d.destroy_fence(fence, None);
             r.context("queue submit")?;
         }
@@ -1275,6 +1348,83 @@ impl Vulkan {
         })
     }
 
+    /// `copy_many` and `write_many` in one command buffer and fence wait (host-coherent mapped writes inline).
+    pub fn copy_and_write(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)], writes: &[(&Buffer, usize, &[u8])]) -> Result<()> {
+        for &(s, so, d, doff, n) in copies {
+            self.owns(s)?;
+            self.owns(d)?;
+            ensure!((so + n) as u64 <= s.size && (doff + n) as u64 <= d.size, "copy past the buffer end");
+        }
+        let staged: Vec<_> = writes.iter().filter(|w| w.0.map == 0 && !w.2.is_empty()).collect();
+        for &(b, off, data) in writes.iter().filter(|w| w.0.map != 0) {
+            ensure!((off + data.len()) as u64 <= b.size, "write past the buffer end");
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), (b.map as *mut u8).add(off), data.len()) };
+        }
+        let total: usize = staged.iter().map(|w| w.2.len()).sum();
+        let st = if total > 0 { Some(self.staging(total as u64)?) } else { None };
+        if let Some(stb) = &st {
+            unsafe {
+                let d = &self.inner.device;
+                let p = d.map_memory(stb.mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+                let mut o = 0;
+                for w in &staged {
+                    std::ptr::copy_nonoverlapping(w.2.as_ptr(), p.add(o), w.2.len());
+                    o += w.2.len();
+                }
+                d.unmap_memory(stb.mem);
+            }
+        }
+        self.one_shot(|d, cb| unsafe {
+            for &(s, so, dst, doff, n) in copies.iter().filter(|c| c.4 > 0) {
+                let region = [vk::BufferCopy::default().src_offset(so as u64).dst_offset(doff as u64).size(n as u64)];
+                d.cmd_copy_buffer(cb, s.buf, dst.buf, &region);
+            }
+            if let Some(stb) = &st {
+                let mut o = 0u64;
+                for w in &staged {
+                    let region = [vk::BufferCopy::default().src_offset(o).dst_offset(w.1 as u64).size(w.2.len() as u64)];
+                    d.cmd_copy_buffer(cb, stb.buf, w.0.buf, &region);
+                    o += w.2.len() as u64;
+                }
+            }
+        })
+    }
+
+    /// Submit buffer-to-buffer copies on the side queue and return immediately without waiting.
+    pub fn copy_many_async(&self, copies: &[(&Buffer, usize, &Buffer, usize, usize)]) -> Result<Option<AsyncCopy>> {
+        let (Some(q), Some(pool)) = (self.side_queue, self.side_pool) else { return Ok(None) };
+        for &(s, so, d, doff, n) in copies {
+            self.owns(s)?;
+            self.owns(d)?;
+            ensure!((so + n) as u64 <= s.size && (doff + n) as u64 <= d.size, "copy past the buffer end");
+        }
+        if copies.iter().all(|c| c.4 == 0) {
+            return Ok(None);
+        }
+        unsafe {
+            let d = &self.inner.device;
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?[0];
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let before = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &before, &[], &[]);
+            for &(s, so, dst, doff, n) in copies.iter().filter(|c| c.4 > 0) {
+                let region = [vk::BufferCopy::default().src_offset(so as u64).dst_offset(doff as u64).size(n as u64)];
+                d.cmd_copy_buffer(cb, s.buf, dst.buf, &region);
+            }
+            let after = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::MEMORY_READ)];
+            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &after, &[], &[]);
+            d.end_command_buffer(cb)?;
+            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cbs = [cb];
+            if let Err(e) = d.queue_submit(q, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence) {
+                d.destroy_fence(fence, None);
+                d.free_command_buffers(pool, &[cb]);
+                return Err(e).context("side queue submit");
+            }
+            Ok(Some(AsyncCopy { cb, fence, pool, inner: self.inner.clone() }))
+        }
+    }
+
     /// Copy the first `size` bytes of `src` to the start of `dst`.
     pub fn copy(&self, src: &Buffer, dst: &Buffer, size: usize) -> Result<()> {
         self.owns(src)?;
@@ -1342,6 +1492,9 @@ impl Drop for Vulkan {
             }
             d.destroy_descriptor_set_layout(self.set_layout, None);
             d.destroy_command_pool(self.pool, None);
+            if let Some(sp) = self.side_pool {
+                d.destroy_command_pool(sp, None);
+            }
         }
     }
 }

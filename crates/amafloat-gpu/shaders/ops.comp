@@ -195,17 +195,7 @@ float dot8(uvec4 w, float x[8]) {
 shared uvec4 xs[XS_LEN];
 #ifdef HZ
 HMat hm;
-#if KERNEL == K_MOE
-// Warps of a workgroup may run different matrices: the LUT is read from device memory
-// (u16 len | sym << 8, widened as the shared copy of K_GEMV).
-uint lut_w(uint i) {
-    uint e = uint(RBF(hm.lut).v[i]);
-    return (e & 0xffu) | ((e << 16) & 0xff000000u);
-}
-#define LUT(i) lut_w(i)
-#else
 shared uint lut[1 << LB];
-#endif
 #define STREAM_AT(i) RU32(hm.stream).v[i]
 #include "hz_stream.glsl"
 #endif
@@ -243,12 +233,14 @@ void stage_x() {
         // stores it to s1.
         for (uint c = t; c < uint(kc); c += NT) {
             float m[8];
-            [[unroll]] for (int e = 0; e < 8; e++) {
-                const uint i = c * 8u + uint(e);
-                float a = 0.0;
-                for (int j = 0; j < op.i0; j++) a += bfr(bfr(sigm(ldbf(op.x, uint(j * K) + i))) * ldbf(op.s[0], uint(j * K) + i));
-                m[e] = bfr(a * op.f1);
+            [[unroll]] for (int e = 0; e < 8; e++) m[e] = 0.0;
+            for (int j = 0; j < op.i0; j++) {
+                float u[8], xn[8];
+                unpack8(RU4(op.x).v[uint(j * kc) + c], u);
+                unpack8(RU4(op.s[0]).v[uint(j * kc) + c], xn);
+                [[unroll]] for (int e = 0; e < 8; e++) m[e] += bfr(bfr(sigm(u[e])) * xn[e]);
             }
+            [[unroll]] for (int e = 0; e < 8; e++) m[e] = bfr(m[e] * op.f1);
             xs[xoff + c] = uvec4(pack2(m[0], m[1]), pack2(m[2], m[3]), pack2(m[4], m[5]), pack2(m[6], m[7]));
             if (op.s[1] != 0 && gl_WorkGroupID.x == 0u) RU4c(op.s[1]).v[c] = xs[xoff + c];
         }
@@ -736,24 +728,37 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer RU6
 
 // All rows of nm matrices (the k selected experts, + the shared expert's as s0 if nm > k):
 // matrix j's input at xs + j * xstride (uvec4).
+// HZ path: U is a multiple of WPB (host rounds u_up/u_down), so all warps of a workgroup share matrix j
+// at each step and can decode from one shared-memory LUT staged for that matrix.
 void multi_gemv(int k, int nm, int N, int K, int xstride) {
+    const uint t = gl_LocalInvocationIndex;
     const int w = int(warp_in_wg()), nw = int(gl_NumWorkGroups.x) * WPB;
 #ifdef HZ
     const int U = op.i4;
+    for (int base = int(gl_WorkGroupID.x) * WPB; base < nm * U; base += nw) {
+        const int item = base + w, j = base / U;
+        hm = RHMat(j < k ? op.w + uint64_t(sel[j]) * 48ul : op.s[0]).m;
+        for (uint i = t; i < (1u << LB); i += NT) {
+            uint e = uint(RBF(hm.lut).v[i]);
+            lut[i] = (e & 0xffu) | ((e << 16) & 0xff000000u);
+        }
+        barrier();
+        if (item < nm * U) {
+            ybase = op.y + uint64_t(j) * uint64_t(N) * 2ul;
+            xoff = uint(j * xstride);
+            hz_slice(item % U, N, K);
+        }
+        barrier();
+    }
 #else
     const int U = N / R;
-#endif
     for (int item = int(gl_WorkGroupID.x) * WPB + w; item < nm * U; item += nw) {
         const int j = item / U, unit = item % U;
         ybase = op.y + uint64_t(j) * uint64_t(N) * 2ul;
         xoff = uint(j * xstride);
-#ifdef HZ
-        hm = RHMat(j < k ? op.w + uint64_t(sel[j]) * 48ul : op.s[0]).m;
-        hz_slice(unit, N, K);
-#else
         bf_group(j < k ? RU64(op.w).v[sel[j]] : op.s[0], N, K, unit, true);
-#endif
     }
+#endif
 }
 
 void main() {
